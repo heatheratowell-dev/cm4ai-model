@@ -2,8 +2,8 @@ FROM python:3.10-slim
 
 WORKDIR /opt/model
 
-RUN pip install --no-cache-dir numpy pillow scikit-learn && \
-    pip install --no-cache-dir torch --index-url https://pytorch.org
+RUN pip install --no-cache-dir numpy pillow scikit-learn
+RUN pip install --no-cache-dir torch --index-url https://pytorch.org
 
 COPY predict.py /opt/model/predict.py
 COPY kolf_v4_championship_unet.pt /opt/model/kolf_v4_championship_unet.pt
