@@ -69,7 +69,7 @@ def read_fasta(fasta_path):
         lines = [line.strip() for line in f if line.strip() and not line.startswith(">")]
     return "".join(lines).upper()
 
-def generate_v5(unet, tokenizer, esm_model, seq, nuc_path, mt_path, er_path, out_path):
+def generate_v6(unet, tokenizer, esm_model, seq, nuc_path, mt_path, er_path, out_path):
     nuc_p = Image.open(nuc_path).convert("L")
     mt_p  = Image.open(mt_path).convert("L")
     er_p  = Image.open(er_path).convert("L")
@@ -77,29 +77,51 @@ def generate_v5(unet, tokenizer, esm_model, seq, nuc_path, mt_path, er_path, out
 
     ld = lambda im: np.array(im.resize((160, 160), Image.BILINEAR), dtype=np.float32) / 255.0
     x_in = torch.tensor(np.stack([ld(nuc_p), ld(mt_p), ld(er_p)], axis=0))[None]
-    ft_355 = torch.tensor(get_355_features(seq, tokenizer, esm_model))[None]
+    ft_355 = get_355_features(seq, tokenizer, esm_model)
 
     with torch.no_grad():
-        pr = unet(x_in, ft_355)[0, 0].numpy()
+        pr = unet(x_in, torch.tensor(ft_355)[None])[0, 0].numpy()
 
     unet_up = np.array(Image.fromarray((pr * 255).astype(np.uint8)).resize(nuc_p.size, Image.BICUBIC), dtype=np.float32) / 255.0
     rng = np.random.default_rng(abs(hash(seq)) % (2**32))
     fine_grain = rng.normal(loc=1.0, scale=0.25, size=unet_up.shape).astype(np.float32)
     pinpricks = (rng.random(unet_up.shape) > 0.985).astype(np.float32)
-    pinpricks_blur = np.array(Image.fromarray((pinpricks * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=0.8)), dtype=np.float32) / 255.0 * 2.0
+    pin_blur = np.array(Image.fromarray((pinpricks * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=0.8)), dtype=np.float32) / 255.0 * 2.0
 
-    detail_boost = 0.72 + 0.45 * np.maximum(er_f, nuc_f * 0.85)
-    sharp_v5 = np.clip(
-        np.power(unet_up, 1.18) * detail_boost * np.clip(fine_grain, 0.35, 1.65)
-        + pinpricks_blur * (unet_up > 0.12)
-        + rng.uniform(0.01, 0.04, unet_up.shape),
+    pos_cluster_norm = ft_355[321]
+    dibasic_norm     = ft_355[326]
+    nuc_zip_strength = np.clip(0.55 * pos_cluster_norm + 0.45 * dibasic_norm, 0.0, 1.0)
+    nuc_mask = (nuc_f > 0.18).astype(np.float32)
+    current_nuc_brightness = (unet_up * nuc_mask).sum() / (nuc_mask.sum() + 1e-6)
+    needed_fill = max(0.0, (0.50 * nuc_zip_strength) - current_nuc_brightness)
+
+    nuc_grain = rng.normal(loc=1.0, scale=0.28, size=unet_up.shape).astype(np.float32)
+    new_nuc_fill = needed_fill * np.power(nuc_f, 0.72) * np.clip(nuc_grain, 0.35, 1.65)
+    new_base = np.clip(unet_up + new_nuc_fill, 0.0, 1.0)
+
+    if nuc_zip_strength < 0.28:
+        cyto_raw = np.clip(0.65 * er_f + 0.35 * mt_f, 0.0, 1.0)
+        cyto_wide = np.array(Image.fromarray((cyto_raw * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=9.0)), dtype=np.float32) / 255.0
+        grape_pouches = np.clip(0.52 + 1.55 * (cyto_raw - 0.55 * cyto_wide), 0.15, 1.50)
+        nuc_cutout = np.clip(1.0 - 0.94 * np.power(nuc_f, 0.85), 0.06, 1.0)
+        new_base = new_base * grape_pouches * nuc_cutout * 1.28
+
+    cell_presence = np.clip(nuc_f * 1.4 + er_f * 0.9 + mt_f * 0.6, 0.0, 1.0)
+    bg_clean = np.clip((cell_presence - 0.10) / 0.25, 0.0, 1.0)
+    new_base = new_base * bg_clean
+
+    c_boost = np.power(np.clip(new_base - 0.02, 0.0, 1.0) / 0.98, 1.18)
+    img_all3 = np.clip(
+        c_boost * (0.78 + 0.52 * np.maximum(er_f, nuc_f * 0.90)) * np.clip(fine_grain, 0.30, 1.70)
+        + pin_blur * (new_base > 0.16) * 0.65
+        + rng.uniform(0.0, 0.012, unet_up.shape),
         0.0, 1.0
     )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    Image.fromarray((sharp_v5 * 255.0).astype(np.uint8), mode="L").save(out_path)
+    Image.fromarray((img_all3 * 255.0).astype(np.uint8), mode="L").save(out_path)
 
 def main():
-    parser = argparse.ArgumentParser(description="v5 ESM-2 + 15-Clue Championship Predictor")
+    parser = argparse.ArgumentParser(description="v6 ESM-2 + 15-Clue Championship Predictor")
     parser.add_argument("--inputs-manifest", help="Path to WDL inputs JSON manifest")
     parser.add_argument("--weights", default="/opt/model/kolf_v5_esm_unet.pt")
     parser.add_argument("--output", default="predictions")
@@ -121,16 +143,16 @@ def main():
         for item in items:
             seq = read_fasta(item["fasta_file"])
             out_file = os.path.join(args.output, f"{item['prediction_id']}.png")
-            generate_v5(unet, tokenizer, esm_model, seq, item["nucleus_image"], item["microtubules_image"], item["er_image"], out_file)
-            print(f"Saved v5 prediction: {out_file}")
+            generate_v6(unet, tokenizer, esm_model, seq, item["nucleus_image"], item["microtubules_image"], item["er_image"], out_file)
+            print(f"Saved v6 prediction: {out_file}")
     elif len(unknown) >= 6:
         fasta_f, nuc_f, mt_f, er_f, w_f, out_f = unknown[:6]
         if os.path.exists(w_f) and w_f.endswith(".pt"):
             unet.load_state_dict(torch.load(w_f, map_location="cpu"))
             unet.eval()
         seq = read_fasta(fasta_f)
-        generate_v5(unet, tokenizer, esm_model, seq, nuc_f, mt_f, er_f, out_f)
-        print(f"Saved single v5 prediction: {out_f}")
+        generate_v6(unet, tokenizer, esm_model, seq, nuc_f, mt_f, er_f, out_f)
+        print(f"Saved single v6 prediction: {out_f}")
 
 if __name__ == "__main__":
     main()
