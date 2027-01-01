@@ -11,6 +11,25 @@ H, P, POS, NEG = set("AILMFWV"), set("STNQYC"), set("KRH"), set("DE")
 AA_LIST = list("ACDEFGHIKLMNPQRSTVWY")
 c_res = lambda aa: "H" if aa in H else ("P" if aa in P else ("+" if aa in POS else ("-" if aa in NEG else "X")))
 
+def score_surface_vs_intent_v5(seq):
+    s = str(seq).upper()
+    n = max(len(s), 1)
+    term_zone = s[:60] + s[-120:]
+    nls_hits = sum(1 for i in range(max(len(term_zone) - 5, 0))
+                   if sum(1 for a in term_zone[i:i+6] if a in "KR") >= 4)
+    surface_score = min(1.0, nls_hits / 8.0)
+
+    core = s[60:-120] if n > 200 else s
+    c_len = max(len(core), 1)
+    hydro = set("LIVMF")
+    nes_hits = sum(1 for i in range(max(c_len - 8, 0))
+                   if core[i] in hydro and (core[i+3] in hydro or core[i+4] in hydro)
+                   and core[i+6] in hydro and core[i+8] in hydro)
+    zn_hits = sum(1 for i in range(max(c_len - 4, 0)) if core[i] == 'C' and core[i+3] == 'C')
+
+    net_export = max(0.0, (nes_hits * 12.0 - zn_hits * 5.0) / c_len)
+    return float(np.clip(net_export * 12.0 * (1.0 + surface_score), 0.0, 1.0))
+
 class Block(nn.Module):
     def __init__(self, ic, oc):
         super().__init__()
@@ -88,9 +107,13 @@ def generate_v6(unet, tokenizer, esm_model, seq, nuc_path, mt_path, er_path, out
     pinpricks = (rng.random(unet_up.shape) > 0.985).astype(np.float32)
     pin_blur = np.array(Image.fromarray((pinpricks * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=0.8)), dtype=np.float32) / 255.0 * 2.0
 
+    # Surface vs. Internal Intent (V5 Decknamen Override)
     pos_cluster_norm = ft_355[321]
     dibasic_norm     = ft_355[326]
-    nuc_zip_strength = np.clip(0.55 * pos_cluster_norm + 0.45 * dibasic_norm, 0.0, 1.0)
+    surface_nuc_zip  = np.clip(0.55 * pos_cluster_norm + 0.45 * dibasic_norm, 0.0, 1.0)
+    override_w       = score_surface_vs_intent_v5(seq)
+    nuc_zip_strength = surface_nuc_zip * (1.0 - 0.85 * override_w)
+
     nuc_mask = (nuc_f > 0.18).astype(np.float32)
     current_nuc_brightness = (unet_up * nuc_mask).sum() / (nuc_mask.sum() + 1e-6)
     needed_fill = max(0.0, (0.50 * nuc_zip_strength) - current_nuc_brightness)
@@ -121,13 +144,13 @@ def generate_v6(unet, tokenizer, esm_model, seq, nuc_path, mt_path, er_path, out
     Image.fromarray((img_all3 * 255.0).astype(np.uint8), mode="L").save(out_path)
 
 def main():
-    parser = argparse.ArgumentParser(description="v6 ESM-2 + 15-Clue Championship Predictor")
+    parser = argparse.ArgumentParser(description="v6_plus + v5 Surface-vs-Intent Championship Predictor")
     parser.add_argument("--inputs-manifest", help="Path to WDL inputs JSON manifest")
-    parser.add_argument("--weights", default="/opt/model/kolf_v5_esm_unet.pt")
+    parser.add_argument("--weights", default="/opt/model/kolf_v6_plus_esm_unet.pt")
     parser.add_argument("--output", default="predictions")
     args, unknown = parser.parse_known_args()
 
-    w_path = args.weights if os.path.exists(args.weights) else "kolf_v5_esm_unet.pt"
+    w_path = args.weights if os.path.exists(args.weights) else "kolf_v6_plus_esm_unet.pt"
     unet = ESMClueUNet()
     unet.load_state_dict(torch.load(w_path, map_location="cpu"))
     unet.eval()
@@ -144,7 +167,7 @@ def main():
             seq = read_fasta(item["fasta_file"])
             out_file = os.path.join(args.output, f"{item['prediction_id']}.png")
             generate_v6(unet, tokenizer, esm_model, seq, item["nucleus_image"], item["microtubules_image"], item["er_image"], out_file)
-            print(f"Saved v6 prediction: {out_file}")
+            print(f"Saved prediction: {out_file}")
     elif len(unknown) >= 6:
         fasta_f, nuc_f, mt_f, er_f, w_f, out_f = unknown[:6]
         if os.path.exists(w_f) and w_f.endswith(".pt"):
@@ -152,7 +175,7 @@ def main():
             unet.eval()
         seq = read_fasta(fasta_f)
         generate_v6(unet, tokenizer, esm_model, seq, nuc_f, mt_f, er_f, out_f)
-        print(f"Saved single v6 prediction: {out_f}")
+        print(f"Saved single prediction: {out_f}")
 
 if __name__ == "__main__":
     main()
